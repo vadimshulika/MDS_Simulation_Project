@@ -7,6 +7,7 @@ from src.engines.pycuda_engine import run_md_pycuda
 from src.utils.data_manager import DataManager
 from src.visualization.visualizer import MDVisualizer
 
+
 def main():
     # ==============================
     # 1. ЗАДАНИЕ НАЧАЛЬНЫХ УСЛОВИЙ
@@ -28,10 +29,10 @@ def main():
     runner = MDRunner(system)
     
     # Передаем название и саму функцию для выполнения
-    runner.execute('Python', run_md_python)
-    runner.execute('Numba', run_md_numba)
+    #runner.execute('Python', run_md_python)
+    #runner.execute('Numba', run_md_numba)
     runner.execute('CuPy', run_md_cupy)
-    runner.execute('PyCuda', run_md_pycuda)
+    #runner.execute('PyCuda', run_md_pycuda)
     
     # ==============================
     # 3. ВЫВОД РЕЗУЛЬТАТОВ
@@ -45,10 +46,10 @@ def main():
     print("\nЗапуск графического модуля...")
     viz = MDVisualizer(system.L)
 
-    #Ek, Ep, Etot = runner.get_energies('CuPy')
-    #history = runner.get_history('CuPy')
+    Ek, Ep, Etot = runner.get_energies('CuPy')
+    history = runner.get_history('CuPy')
 
-    #viz.plot_energy(Ek, Ep, Etot)
+    viz.plot_energy(Ek, Ep, Etot)
     #viz.plot_interactive_history(history)
 
     #Ek, Ep, Etot = runner.get_energies('PyCuda')

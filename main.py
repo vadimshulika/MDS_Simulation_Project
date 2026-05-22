@@ -45,6 +45,10 @@ def main():
     print("\nЗапуск графического модуля...")
     viz = MDVisualizer(system.L)
 
+    # Получение гистограммы распределения начальных скоростей
+    initial_positions, initial_velocities = system.get_state_copy()
+    viz.plot_velocity_distribution(initial_velocities)
+
     #Ek, Ep, Etot = runner.get_energies('CuPy')
     #history = runner.get_history('CuPy')
 

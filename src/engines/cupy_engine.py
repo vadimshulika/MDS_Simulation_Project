@@ -1,13 +1,16 @@
 """
 Module for CUDA-accelerated molecular dynamics using CuPy.
-Optimized for consumer GPUs (FP32) with asynchronous memory transfers.
+
+Optimized for consumer GPUs (FP32) with asynchronous memory transfers
+to bypass host-device bottlenecks during trajectory saving.
 """
+
 import cupy as cp
 import numpy as np
 
-# ==============================
-# CUDA ЯДРО ДЛЯ РАСЧЕТА СИЛ (ОПТИМИЗИРОВАНО ПОД FP32)
-# ==============================
+# ==============================================================================
+# CUDA KERNEL FOR FORCE CALCULATION (OPTIMIZED FOR FP32)
+# ==============================================================================
 cuda_source = '''
 extern "C" __global__
 void compute_forces_kernel(
@@ -36,17 +39,17 @@ void compute_forces_kernel(
         float dy = yi - pos[j * 3 + 1];
         float dz = zi - pos[j * 3 + 2];
 
-        // Симметричное минимальное изображение (PBC)
+        // Symmetric minimum image convention (PBC)
         dx -= L * roundf(dx / L);
         dy -= L * roundf(dy / L);
         dz -= L * roundf(dz / L);
 
-        float r2 = dx*dx + dy*dy + dz*dz;
+        float r2 = dx * dx + dy * dy + dz * dz;
 
-        // Защита от деления на ноль
+        // Protection against division by zero
         if (r2 < 1e-12f) continue;
         
-        // Упругое отталкивание (Hard-core)
+        // Hard-core elastic repulsion regularization
         if (r2 < r_core2) r2 = r_core2;
 
         if (r2 < cutoff2) {
@@ -73,17 +76,37 @@ void compute_forces_kernel(
 
 force_kernel = cp.RawKernel(cuda_source, 'compute_forces_kernel')
 
-def run_md_cupy(positions, velocities, steps, dt, mass, L, 
+
+def run_md_cupy(positions, velocities, steps, dt, mass, L,
                 epsilon, sigma, cutoff2, r_core2, save_interval):
-    
+    """
+    Execute the main molecular dynamics loop using CuPy and CUDA acceleration.
+
+    Args:
+        positions (numpy.ndarray): Initial particle positions on host.
+        velocities (numpy.ndarray): Initial particle velocities on host.
+        steps (int): Total number of simulation steps.
+        dt (float): Integration time step.
+        mass (float): Particle mass.
+        L (float): Box size.
+        epsilon (float): Lennard-Jones energy parameter.
+        sigma (float): Lennard-Jones distance parameter.
+        cutoff2 (float): Squared cutoff distance.
+        r_core2 (float): Squared soft-core distance.
+        save_interval (int): Frequency of saving coordinate frames.
+
+    Returns:
+        tuple: Arrays containing (kinetic_energy, potential_energy,
+               total_energy, position_history).
+    """
     device = cp.cuda.Device(0)
     device.use()
-    
+
     N = positions.shape[0]
     if N == 0:
-        raise ValueError("Количество частиц N не может быть нулевым.")
-    
-    # 1. Приведение типов
+        raise ValueError("The number of particles N cannot be zero.")
+
+    # 1. Type casting for FP32 compatibility on graphics hardware
     f_L = np.float32(L)
     f_eps = np.float32(epsilon)
     f_sig = np.float32(sigma)
@@ -91,41 +114,45 @@ def run_md_cupy(positions, velocities, steps, dt, mass, L,
     f_rcore2 = np.float32(r_core2)
     f_dt = np.float32(dt)
     f_mass = np.float32(mass)
-    
-    # 2. Перенос данных в VRAM
+
+    # 2. Transfer data to GPU VRAM
     d_pos = cp.array(positions, dtype=cp.float32, copy=True)
     d_vel = cp.array(velocities, dtype=cp.float32, copy=True)
-    
-    # Принудительное центрирование системы при инициализации (симметричные PBC)
+
+    # Enforce system centering at initialization (symmetric PBC)
     d_pos -= f_L * cp.round(d_pos / f_L)
 
-    # Буферы для сил: текущие и предыдущего шага
+    # Force buffers: current and previous steps
     d_forces = cp.zeros((N, 3), dtype=cp.float32)
     d_old_forces = cp.zeros((N, 3), dtype=cp.float32)
     d_pot_energies = cp.zeros(N, dtype=cp.float32)
-    
+
     threads_per_block = 256
     blocks_per_grid = (N + threads_per_block - 1) // threads_per_block
-    
-    # 3. Настройка асинхронной передачи
+
+    # 3. Configure asynchronous host-device memory transfers
     num_frames = max(1, steps // save_interval)
 
-    # Аллокация pinned памяти
+    # Allocate pinned host memory for non-blocking operations
     mem_size = int(num_frames * N * 3 * 4)
     pinned_mem = cp.cuda.alloc_pinned_memory(mem_size)
-    host_history = np.ndarray((num_frames, N, 3), dtype=np.float32, buffer=pinned_mem)
+    host_history = np.ndarray(
+        (num_frames, N, 3), dtype=np.float32, buffer=pinned_mem
+    )
     transfer_stream = cp.cuda.Stream(non_blocking=True)
 
     def compute_forces_gpu():
+        """Helper to reset buffers and launch the CUDA force kernel."""
         d_forces.data.memset(0, d_forces.nbytes)
         d_pot_energies.data.memset(0, d_pot_energies.nbytes)
         force_kernel(
             (blocks_per_grid,), (threads_per_block,),
-            (d_pos, d_forces, d_pot_energies, N, f_L, f_eps, f_sig, f_cut2, f_rcore2)
+            (d_pos, d_forces, d_pot_energies, N, f_L, f_eps, f_sig, f_cut2,
+             f_rcore2)
         )
         return cp.sum(d_pot_energies) * 0.5
 
-    # Первичный расчет сил (до начала цикла)
+    # Initial force calculation before the main loop starts
     potential_energy = compute_forces_gpu()
 
     Ek_array = cp.zeros(steps, dtype=cp.float32)
@@ -134,42 +161,42 @@ def run_md_cupy(positions, velocities, steps, dt, mass, L,
 
     frame_idx = 0
 
-    # ОСНОВНОЙ ЦИКЛ 
+    # Main Velocity Verlet integration loop
     for step in range(steps):
-        # Сохраняем старые силы до их обновления ядром
+        # Save old forces before updating them with the kernel
         d_old_forces[:] = d_forces
 
-        # 1. Обновление координат 
+        # 1. Update coordinates r(t + dt)
         d_pos += d_vel * f_dt + 0.5 * d_forces / f_mass * (f_dt * f_dt)
-        
-        # Симметричные PBC
+
+        # Apply symmetric Periodic Boundary Conditions (PBC)
         d_pos -= f_L * cp.round(d_pos / f_L)
 
-        # 2. Асинхронное сохранение
+        # 2. Asynchronous trajectory data retrieval (overlap computation/memory)
         if step % save_interval == 0 and frame_idx < num_frames:
             d_pos.get(out=host_history[frame_idx], stream=transfer_stream)
             frame_idx += 1
 
-        # 3. Новые силы (перезаписывает d_forces)
+        # 3. Compute new forces f(t + dt)
         new_potential_energy = compute_forces_gpu()
 
-        # 4. Обновление скоростей с использованием старых и новых сил
-        d_vel += 0.5 * (d_old_forces + d_forces) / f_mass * f_dt 
-        
-        # Расчет энергий
+        # 4. Update velocities v(t + dt) using old and new forces
+        d_vel += 0.5 * (d_old_forces + d_forces) / f_mass * f_dt
+
+        # Calculate thermodynamic energy metrics
         kinetic_energy = 0.5 * f_mass * cp.sum(d_vel**2)
-        
+
         Ek_array[step] = kinetic_energy
         Ep_array[step] = new_potential_energy
         Etot_array[step] = kinetic_energy + new_potential_energy
 
-    # Синхронизация потоков
+    # Synchronize GPU streams and host threads upon loop completion
     cp.cuda.Stream.null.synchronize()
     transfer_stream.synchronize()
 
     return (
-        cp.asnumpy(Ek_array), 
-        cp.asnumpy(Ep_array), 
-        cp.asnumpy(Etot_array), 
+        cp.asnumpy(Ek_array),
+        cp.asnumpy(Ep_array),
+        cp.asnumpy(Etot_array),
         host_history.copy()
     )

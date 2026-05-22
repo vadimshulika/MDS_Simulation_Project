@@ -1,34 +1,40 @@
 """
 Module for PyCUDA-accelerated molecular dynamics.
-Optimized for consumer GPUs (FP32) with asynchronous memory transfers and isolated execution.
+
+Optimized for consumer GPUs (FP32) with asynchronous memory transfers
+and isolated context execution.
 """
+
+import atexit
+import numpy as np
 import pycuda.driver as cuda
-import pycuda.gpuarray as gpuarray
 from pycuda.compiler import SourceModule
 from pycuda.elementwise import ElementwiseKernel
+import pycuda.gpuarray as gpuarray
 from pycuda.reduction import ReductionKernel
-import numpy as np
-import atexit
 
+# Initialize PyCUDA and primary context
 cuda.init()
 cu_device = cuda.Device(0)
 
 cu_context = cu_device.retain_primary_context()
 cu_context.push()
 
-# Регистрация функции для корректного освобождения ресурсов при завершении
+
 def cleanup_context():
+    """Pop and release the primary CUDA context on application exit."""
     cu_context.pop()
     if hasattr(cuda.device_attribute, 'RELEASE_PRIMARY_CONTEXT'):
         cu_device.release_primary_context()
 
+
 atexit.register(cleanup_context)
 
-# ==============================
-# КОМПИЛЯЦИЯ ЯДЕР С++ (GPU)
-# ==============================
+# ==============================================================================
+# C++ KERNEL COMPILATION (GPU)
+# ==============================================================================
 
-# 1. Основное ядро расчета сил (FP32)
+# 1. Main force calculation kernel (FP32)
 mod_forces = SourceModule("""
 extern "C" __global__
 void compute_forces(
@@ -54,12 +60,12 @@ void compute_forces(
         float dy = yi - pos[j * 3 + 1];
         float dz = zi - pos[j * 3 + 2];
 
-        // Симметричное минимальное изображение (PBC)
+        // Symmetric minimum image convention (Periodic Boundary Conditions)
         dx -= L * roundf(dx / L);
         dy -= L * roundf(dy / L);
         dz -= L * roundf(dz / L);
 
-        float r2 = dx*dx + dy*dy + dz*dz;
+        float r2 = dx * dx + dy * dy + dz * dz;
 
         if (r2 < 1e-12f) continue;
         if (r2 < r_core2) r2 = r_core2;
@@ -87,12 +93,12 @@ void compute_forces(
 """)
 force_kernel = mod_forces.get_function("compute_forces")
 
-# 2. Векторные ядра для алгоритма Velocity Verlet
+# 2. Vectorized elementwise kernels for the Velocity Verlet algorithm
 update_pos_pbc = ElementwiseKernel(
     "float *pos, float *vel, float *force, float dt, float mass, float L",
     """
     pos[i] += vel[i] * dt + 0.5f * (force[i] / mass) * dt * dt;
-    pos[i] -= L * roundf(pos[i] / L); // Симметричные PBC
+    pos[i] -= L * roundf(pos[i] / L); // Symmetric PBC mapping
     """,
     "update_pos_pbc"
 )
@@ -103,15 +109,21 @@ update_vel = ElementwiseKernel(
     "update_vel"
 )
 
-# 3. Ядра для агрегации энергий в VRAM
-sum_pot = ReductionKernel(np.float32, neutral="0", reduce_expr="a+b", map_expr="x[i]", arguments="float *x")
-dot_vel = ReductionKernel(np.float32, neutral="0", reduce_expr="a+b", map_expr="x[i]*y[i]", arguments="float *x, float *y")
+# 3. Reduction and specialized kernels for energy tracking within VRAM
+sum_pot = ReductionKernel(
+    np.float32, neutral="0", reduce_expr="a+b", map_expr="x[i]",
+    arguments="float *x"
+)
+dot_vel = ReductionKernel(
+    np.float32, neutral="0", reduce_expr="a+b", map_expr="x[i]*y[i]",
+    arguments="float *x, float *y"
+)
 
 mod_save = SourceModule("""
 __global__ void save_energies(float* Ek_hist, float* Ep_hist, float* Etot_hist, 
                               float* v2_val, float* ep_val, int step, float mass) {
     float ek = 0.5f * mass * v2_val[0];
-    float ep = ep_val[0] * 0.5f; // Корректировка двойного учета пар
+    float ep = ep_val[0] * 0.5f; // Adjustment for double-counted pairs
     
     Ek_hist[step] = ek;
     Ep_hist[step] = ep;
@@ -121,15 +133,35 @@ __global__ void save_energies(float* Ek_hist, float* Ep_hist, float* Etot_hist,
 save_energies_kernel = mod_save.get_function("save_energies")
 
 
-# ==============================
-# ИНТЕРФЕЙС ИЗОЛИРОВАННОГО ВЫЧИСЛЕНИЯ
-# ==============================
+# ==============================================================================
+# ISOLATED EXECUTION INTERFACE
+# ==============================================================================
 
-def run_md_pycuda(positions, velocities, steps, dt, mass, L, 
+def run_md_pycuda(positions, velocities, steps, dt, mass, L,
                   epsilon, sigma, cutoff2, r_core2, save_interval):
+    """
+    Execute the molecular dynamics loop using PyCUDA acceleration.
+
+    Args:
+        positions (numpy.ndarray): Initial particle positions on host.
+        velocities (numpy.ndarray): Initial particle velocities on host.
+        steps (int): Total number of simulation steps.
+        dt (float): Integration time step.
+        mass (float): Particle mass.
+        L (float): Box size.
+        epsilon (float): Lennard-Jones energy parameter.
+        sigma (float): Lennard-Jones distance parameter.
+        cutoff2 (float): Squared cutoff distance.
+        r_core2 (float): Squared soft-core distance.
+        save_interval (int): Frequency of saving coordinate frames.
+
+    Returns:
+        tuple: Arrays containing (kinetic_energy, potential_energy,
+               total_energy, position_history).
+    """
     N = positions.shape[0]
 
-    # Строгое приведение типов
+    # Strict type casting for float32 compatibility
     f_L = np.float32(L)
     f_eps = np.float32(epsilon)
     f_sig = np.float32(sigma)
@@ -138,12 +170,15 @@ def run_md_pycuda(positions, velocities, steps, dt, mass, L,
     f_dt = np.float32(dt)
     f_mass = np.float32(mass)
 
-    # Инициализация структур на стороне GPU
+    # Allocate GPU arrays and transfer data
     pos_gpu = gpuarray.to_gpu(positions.astype(np.float32))
     vel_gpu = gpuarray.to_gpu(velocities.astype(np.float32))
     
-    # Симметричное центрирование начальных координат
-    update_pos_pbc(pos_gpu, gpuarray.zeros_like(vel_gpu), gpuarray.zeros_like(vel_gpu), np.float32(0.0), f_mass, f_L)
+    # Symmetrically center initial positions
+    update_pos_pbc(
+        pos_gpu, gpuarray.zeros_like(vel_gpu), gpuarray.zeros_like(vel_gpu),
+        np.float32(0.0), f_mass, f_L
+    )
 
     force_gpu = gpuarray.zeros_like(pos_gpu)
     new_force_gpu = gpuarray.zeros_like(pos_gpu)
@@ -153,16 +188,16 @@ def run_md_pycuda(positions, velocities, steps, dt, mass, L,
     Ep_hist_gpu = gpuarray.zeros(steps, dtype=np.float32)
     Etot_hist_gpu = gpuarray.zeros(steps, dtype=np.float32)
 
-    # Параметры сетки
+    # Grid parameters
     block_size = 256
     grid_size = (N + block_size - 1) // block_size
 
-    # Подготовка инфраструктуры асинхронной передачи
+    # Prepare asynchronous transfer infrastructure
     num_frames = max(1, steps // save_interval)
     host_history = cuda.pagelocked_empty((num_frames, N, 3), dtype=np.float32)
     transfer_stream = cuda.Stream()
 
-    # Первичный расчет сил (t = 0)
+    # Initial force calculation (t = 0)
     force_kernel(
         pos_gpu, force_gpu, pot_energy_gpu,
         np.int32(N), f_L, f_eps, f_sig, f_cut2, f_rcore2,
@@ -171,31 +206,34 @@ def run_md_pycuda(positions, velocities, steps, dt, mass, L,
 
     frame_idx = 0
 
-    # ОСНОВНОЙ ЦИКЛ
+    # Main Verlet Loop
     for step in range(steps):
         
-        # 1. Обновление координат r(t + dt)
+        # 1. Update coordinates r(t + dt)
         update_pos_pbc(pos_gpu, vel_gpu, force_gpu, f_dt, f_mass, f_L)
 
-        # 2. Асинхронное сохранение истории координат в Pinned Memory
+        # 2. Asynchronous trajectory streaming to host pinned memory
         if step % save_interval == 0 and frame_idx < num_frames:
-            cuda.memcpy_dtoh_async(host_history[frame_idx], pos_gpu.gpudata, stream=transfer_stream)
+            cuda.memcpy_dtoh_async(
+                host_history[frame_idx], pos_gpu.gpudata,
+                stream=transfer_stream
+            )
             frame_idx += 1
 
-        # 3. Расчет новых сил f(t + dt)
+        # 3. Calculate new forces f(t + dt)
         force_kernel(
             pos_gpu, new_force_gpu, pot_energy_gpu,
             np.int32(N), f_L, f_eps, f_sig, f_cut2, f_rcore2,
             block=(block_size, 1, 1), grid=(grid_size, 1)
         )
 
-        # 4. Обновление скоростей v(t + dt)
+        # 4. Update velocities v(t + dt)
         update_vel(vel_gpu, force_gpu, new_force_gpu, f_dt, f_mass)
 
-        # Перестановка указателей (Симплектичность Верле)
+        # Swap pointers (Velocity Verlet symplecticity)
         force_gpu, new_force_gpu = new_force_gpu, force_gpu
 
-        # 5. Вычисление и сохранение энергий непосредственно на GPU
+        # 5. Compute and log thermodynamic metrics directly on the GPU
         ep_scalar_gpu = sum_pot(pot_energy_gpu)
         v2_scalar_gpu = dot_vel(vel_gpu, vel_gpu)
 
@@ -205,7 +243,7 @@ def run_md_pycuda(positions, velocities, steps, dt, mass, L,
             block=(1, 1, 1), grid=(1, 1)
         )
 
-    # Синхронизация потоков перед возвратом данных
+    # Synchronize GPU operations before transferring data back
     cuda.Context.synchronize()
     transfer_stream.synchronize()
 
@@ -213,5 +251,5 @@ def run_md_pycuda(positions, velocities, steps, dt, mass, L,
         Ek_hist_gpu.get(),
         Ep_hist_gpu.get(),
         Etot_hist_gpu.get(),
-        np.copy(host_history) # Копируем из page-locked памяти в стандартную RAM
+        np.copy(host_history)  # Copy from page-locked memory to standard RAM
     )
